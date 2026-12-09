@@ -603,6 +603,8 @@ type Config struct {
 
 	LimitFallbackUpload   LimitFallback
 	LimitFallbackDownload LimitFallback
+	DialTimeout           time.Duration
+	HandshakeTimeout      time.Duration
 //////////////////////////////////// [REALITY] SECTION END
 
 	// Rand provides the source of entropy for the connection.

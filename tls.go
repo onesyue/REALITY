@@ -48,15 +48,15 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/juju/ratelimit"
 	"github.com/pires/go-proxyproto"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/hkdf"
 )
 
-//////////////////////////////////// [REALITY] SECTION: Reality server
+// ////////////////////////////////// [REALITY] SECTION: Reality server
 type CloseWriteConn interface {
 	net.Conn
 	CloseWrite() error
@@ -115,41 +115,6 @@ func (c *MirrorConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-type RatelimitedConn struct {
-	net.Conn
-	After  int64
-	Bucket *ratelimit.Bucket
-}
-
-func (c *RatelimitedConn) Read(b []byte) (int, error) {
-	n, err := c.Conn.Read(b)
-	if n != 0 {
-		if c.After > 0 {
-			c.After -= int64(n)
-		} else {
-			c.Bucket.Wait(int64(n))
-		}
-	}
-	return n, err
-}
-
-func NewRatelimitedConn(conn net.Conn, limit *LimitFallback) net.Conn {
-	if limit.BytesPerSec == 0 {
-		return conn
-	}
-
-	burstBytesPerSec := limit.BurstBytesPerSec
-	if burstBytesPerSec < limit.BytesPerSec {
-		burstBytesPerSec = limit.BytesPerSec
-	}
-
-	return &RatelimitedConn{
-		Conn:   conn,
-		After:  int64(limit.AfterBytes),
-		Bucket: ratelimit.NewBucketWithRate(float64(limit.BytesPerSec), int64(burstBytesPerSec)),
-	}
-}
-
 var (
 	size  = 17 * 1024
 	empty = make([]byte, size)
@@ -179,11 +144,52 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 		fmt.Printf("REALITY remoteAddr: %v\n", remoteAddr)
 	}
 
-	target, err := config.DialContext(ctx, config.Type, config.Dest)
+	dialTimeout := config.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultRealityDialTimeout
+	}
+	dialCtx, cancelDial := context.WithTimeout(ctx, dialTimeout)
+	target, err := config.DialContext(dialCtx, config.Type, config.Dest)
+	cancelDial()
 	if err != nil {
 		conn.Close()
 		return nil, errors.New("REALITY: failed to dial dest: " + err.Error())
 	}
+
+	// Consumer overlay: after a successful dial, own opt-in sockets before any
+	// blocking header write. Default sessions retain their historical lifetime.
+	cancelFallback := func() {}
+	if config.LimitFallbackUpload.BytesPerSec != 0 || config.LimitFallbackDownload.BytesPerSec != 0 {
+		ctx, cancelFallback = context.WithCancel(ctx)
+		stop := context.AfterFunc(ctx, func() { conn.Close(); target.Close() })
+		// Remove the callback before local cancellation: authenticated connections
+		// returned below must retain their original owner/lifetime.
+		defer func() { stop(); cancelFallback() }()
+	}
+
+	handshakeTimeout := config.HandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = defaultRealityHandshakeTimeout
+	}
+	var handshakeSettled atomic.Bool
+	var handshakeTimedOut atomic.Bool
+	handshakeTimer := time.AfterFunc(handshakeTimeout, func() {
+		if handshakeSettled.CompareAndSwap(false, true) {
+			handshakeTimedOut.Store(true)
+			expired := time.Unix(1, 0)
+			_ = conn.SetDeadline(expired)
+			_ = target.SetDeadline(expired)
+			_ = conn.Close()
+			_ = target.Close()
+			cancelFallback()
+		}
+	})
+	disarmHandshakeTimeout := func() {
+		if handshakeSettled.CompareAndSwap(false, true) {
+			handshakeTimer.Stop()
+		}
+	}
+	defer disarmHandshakeTimeout()
 
 	if config.Xver == 1 || config.Xver == 2 {
 		if _, err = proxyproto.HeaderProxyFromAddrs(config.Xver, conn.RemoteAddr(), conn.LocalAddr()).WriteTo(target); err != nil {
@@ -279,7 +285,15 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 				if (config.MinClientVer == nil || Value(hs.c.ClientVer[:]...) >= Value(config.MinClientVer...)) &&
 					(config.MaxClientVer == nil || Value(hs.c.ClientVer[:]...) <= Value(config.MaxClientVer...)) &&
 					(config.MaxTimeDiff == 0 || time.Since(hs.c.ClientTime).Abs() <= config.MaxTimeDiff) &&
-					(config.ShortIds[hs.c.ClientShortId]) {
+					(config.ShortIds[hs.c.ClientShortId]) &&
+					!globalSessionReplayFilter.checkAndRecord(
+						config.PrivateKey,
+						peerPub,
+						hs.clientHello.random,
+						ciphertext,
+						config.MaxTimeDiff,
+						time.Now(),
+					) {
 					hs.c.conn = conn
 				}
 				break
@@ -291,16 +305,25 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 		}
 		mutex.Unlock()
 		if hs.c.conn != conn {
+			if handshakeTimedOut.Load() {
+				target.Close()
+				conn.Close()
+				cancelFallback()
+				waitGroup.Done()
+				return
+			}
+			disarmHandshakeTimeout()
 			if config.Show && hs.clientHello != nil {
 				fmt.Printf("REALITY remoteAddr: %v\tforwarded SNI: %v\n", remoteAddr, hs.clientHello.serverName)
 			}
-			_, err := io.Copy(target, NewRatelimitedConn(underlying, &config.LimitFallbackUpload))
+			_, err := io.Copy(target, NewRatelimitedConnContext(ctx, underlying, &config.LimitFallbackUpload))
 			// close target writer when received FIN (err==nil)
 			if err == nil {
 				tryCloseWrite(target, false)
 			} else {
 				// Close target when encountering RST (or any other errors)
 				target.Close()
+				cancelFallback()
 			}
 		}
 		waitGroup.Done()
@@ -446,19 +469,30 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 				}
 			}
 			hs.c.isHandshakeComplete.Store(true)
+			disarmHandshakeTimeout()
 			break
 		}
 		mutex.Unlock()
 		if hs.c.out.handshakeLen[0] == 0 { // if the target sent an incorrect Server Hello, or before that
+			if handshakeTimedOut.Load() {
+				conn.Close()
+				target.Close()
+				cancelFallback()
+				waitGroup.Done()
+				return
+			}
+			disarmHandshakeTimeout()
 			if hs.c.conn == conn { // if we processed the Client Hello successfully but the target did not
 				waitGroup.Add(1)
 				go func() {
-					io.Copy(target, NewRatelimitedConn(underlying, &config.LimitFallbackUpload))
+					if _, err := io.Copy(target, NewRatelimitedConnContext(ctx, underlying, &config.LimitFallbackUpload)); err != nil {
+						cancelFallback()
+					}
 					waitGroup.Done()
 				}()
 			}
 			conn.Write(s2cSaved)
-			_, err := io.Copy(underlying, NewRatelimitedConn(target, &config.LimitFallbackDownload))
+			_, err := io.Copy(underlying, NewRatelimitedConnContext(ctx, target, &config.LimitFallbackDownload))
 			// Here is bidirectional direct forwarding:
 			// client ---underlying--- server ---target--- dest
 			// Preserve reverse traffic after clean EOF; release it after a copy error.
@@ -466,6 +500,7 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 				tryCloseWrite(underlying, true)
 			} else {
 				underlying.Close()
+				cancelFallback()
 			}
 		}
 		waitGroup.Done()
@@ -506,6 +541,7 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 		return c
 	*/
 }
+
 //////////////////////////////////// [REALITY] SECTION END
 
 // Client returns a new TLS client side connection
@@ -526,9 +562,9 @@ func Client(conn net.Conn, config *Config) *Conn {
 type listener struct {
 	net.Listener
 	config *Config
-//////////////////////////////////// [REALITY] SECTION: listener
-	conns  chan net.Conn
-	err    error
+	//////////////////////////////////// [REALITY] SECTION: listener
+	conns chan net.Conn
+	err   error
 }
 
 // Accept waits for and returns the next incoming TLS connection.
@@ -578,6 +614,7 @@ func NewListener(inner net.Listener, config *Config) net.Listener {
 	}
 	return l
 }
+
 //////////////////////////////////// [REALITY] SECTION END
 
 // Listen creates a TLS listener accepting connections on the
