@@ -20,6 +20,21 @@ import (
 var GlobalPostHandshakeRecordsLens sync.Map
 var GlobalMaxCSSMsgCount sync.Map
 
+// probeDial dials masquerade targets for record detection. Production uses net.Dial.
+// SetProbeDialForTest replaces it so a test can observe the probe deadline.
+var probeDial = net.Dial
+
+// SetProbeDialForTest installs fn as the masquerade probe dial and returns the
+// previous dial. A nil fn restores net.Dial.
+func SetProbeDialForTest(fn func(network, address string) (net.Conn, error)) func(network, address string) (net.Conn, error) {
+	if fn == nil {
+		fn = net.Dial
+	}
+	prev := probeDial
+	probeDial = fn
+	return prev
+}
+
 func DetectPostHandshakeRecordsLens(config *Config) {
 	for sni := range config.ServerNames {
 		for alpn := range 3 { // 0, 1, 2
@@ -32,7 +47,7 @@ func DetectPostHandshakeRecordsLens(config *Config) {
 							GlobalPostHandshakeRecordsLens.Store(key, []int{})
 						}
 					}()
-					target, err := net.Dial(config.Type, config.Dest)
+					target, err := probeDial(config.Type, config.Dest)
 					if err != nil {
 						return
 					}
@@ -42,6 +57,9 @@ func DetectPostHandshakeRecordsLens(config *Config) {
 							return
 						}
 					}
+					// Bound the probe: a target that accepts TCP but never answers would otherwise leave the
+					// key at false forever, and Server() keeps authenticated connections waiting on it.
+					target.SetDeadline(time.Now().Add(10 * time.Second))
 					detectConn := &PostHandshakeRecordDetectConn{
 						Conn: target,
 						Key:  key,
@@ -67,7 +85,7 @@ func DetectPostHandshakeRecordsLens(config *Config) {
 					io.Copy(io.Discard, uConn)
 				}()
 				go func() {
-					target, err := net.Dial(config.Type, config.Dest)
+					target, err := probeDial(config.Type, config.Dest)
 					if err != nil {
 						return
 					}
@@ -88,6 +106,7 @@ func DetectPostHandshakeRecordsLens(config *Config) {
 					if alpn == 0 {
 						nextProtos = nil
 					}
+					target.SetDeadline(time.Now().Add(10 * time.Second))
 					conn := &CCSDetectConn{
 						Conn: target,
 						Key:  key,
